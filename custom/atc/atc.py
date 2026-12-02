@@ -16,8 +16,6 @@ import sys
 import argparse
 import socket
 
-from PySide6.QtWidgets import QApplication
-
 class Backend():
 
     def __inif__(self, args):

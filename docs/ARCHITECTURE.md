@@ -41,7 +41,11 @@ flowchart LR
     HM["Health monitor<br/>heartbeats, staleness"]
   end
 
-  subgraph UI["UI process (PySide6)"]
+  subgraph GW["Web gateway process"]
+    API["FastAPI + uvicorn<br/>serves the web app,<br/>WebSocket fan-out"]
+  end
+
+  subgraph CLIENTS["Browsers: phones and laptops on the field network"]
     RAD["Radar view<br/>GCS centred, range rings,<br/>pan/zoom, measure tool"]
     TBL["Track table + alerts<br/>link status"]
   end
@@ -64,16 +68,18 @@ flowchart LR
   TS --> CD
   PRED --> CD
 
-  TS -- "ZeroMQ PUB<br/>snapshot @ 30 Hz" --> RAD
-  CD -- "alerts" --> TBL
-  HM -- "link status" --> TBL
+  TS -- "ZeroMQ PUB<br/>snapshot @ 30 Hz" --> API
+  CD -- "alerts" --> API
+  HM -- "link status" --> API
+  API -- "WebSocket JSON" --> RAD
+  API -- "WebSocket JSON" --> TBL
 
   NORM --> REC
   REC -. "replay mode" .-> NORM
 
   SUP -. "monitors" .-> ING
   SUP -. "monitors" .-> CORE
-  SUP -. "monitors" .-> UI
+  SUP -. "monitors" .-> GW
 ```
 
 ### Components
@@ -87,7 +93,8 @@ flowchart LR
 | **Predictor** | Projects tracks forward from heading and speed. Fills gaps while a source is stale and draws trajectories (roadmap Version 3). |
 | **Conflict detector** | Checks separation between tracks, especially between our drone and others, and raises alerts. |
 | **Health monitor** | Tracks heartbeats and data age for each source and drives the health states in section 3. |
-| **UI (PySide6)** | Radar view centred on the GCS with range rings, pan/zoom and a measure tool (roadmap Versions 1 to 3), plus a track table, alerts and link status. |
+| **Web gateway** | FastAPI server on the ground station laptop. Serves the web app, takes the latest snapshot, alerts and link status from the core, and pushes them to every connected browser over WebSocket. Read-only for viewers. |
+| **Web client** | Runs in any phone or laptop browser on the field network. Radar view centred on the GCS with range rings, pan/zoom and a measure tool (roadmap Versions 1 to 3), plus a track table, alerts and link status. |
 | **Flight recorder** | Logs every normalized message to an append-only file. Replay mode feeds a log back through the core for debugging and repeatable tests. |
 | **Supervisor** | Starts every process, watches them and restarts any that crash. |
 
@@ -99,15 +106,18 @@ sequenceDiagram
   participant D as Drone / Web server
   participant A as Adapter
   participant C as ATC core
-  participant U as UI (Qt)
+  participant G as Web gateway
+  participant B as Browser
 
   D->>A: MAVLink GLOBAL_POSITION_INT (10 Hz) / traffic push
   Note over A: decode + stamp t_received<br/>< 1 ms
   A->>C: TrackUpdate over ZeroMQ (IPC)
   Note over C: normalize to ENU, upsert track,<br/>predict, check separation<br/>< 2 ms
-  C-->>U: latest snapshot (conflated, newest wins)
-  Note over U: render tick every 33 ms<br/>draws whatever is newest
-  Note over D,U: Target: sensor to pixel < 50 ms,<br/>excluding radio link time
+  C-->>G: latest snapshot (conflated, newest wins)
+  G-->>B: WebSocket JSON frame
+  Note over G,B: field Wi-Fi: ~5-30 ms
+  Note over B: requestAnimationFrame render,<br/>draws whatever is newest
+  Note over D,B: Target: sensor to pixel < 100 ms,<br/>excluding radio link time
 ```
 
 ## 3. Source health
@@ -150,8 +160,8 @@ class TrackUpdate:
 
 | Goal | How it's met |
 |---|---|
-| **Low latency** | MAVLink arrives over UDP with no extra hops. ZeroMQ over IPC adds microseconds and needs no broker. Each source keeps only its newest value (ZeroMQ's `CONFLATE` option), so old data never queues up. The UI redraws at a fixed 30 Hz on its own timer, so a burst of incoming data can't freeze it. |
-| **High reliability** | Each source runs in its own process, so a parser crash in the web server adapter can't take down our drone's telemetry or the UI. The supervisor restarts crashed processes, adapters reconnect with backoff, and the health states show the operator stale or lost data. The recorder keeps every flight for replay. |
+| **Low latency** | MAVLink arrives over UDP with no extra hops. ZeroMQ over IPC adds microseconds and needs no broker. Each source keeps only its newest value (ZeroMQ's `CONFLATE` option), so old data never queues up. The gateway sends each browser only the newest snapshot, so a slow phone skips frames instead of falling behind. Browsers draw on their own animation loop, so a burst of incoming data can't freeze the display. |
+| **High reliability** | Each source runs in its own process, so a parser crash in the web server adapter can't take down our drone's telemetry or the gateway. The supervisor restarts crashed processes, adapters reconnect with backoff, and the health states show stale or lost data. Browsers reconnect automatically, and one viewer dropping off doesn't affect the others. The web app is served from the laptop with no internet or CDN needed. The recorder keeps every flight for replay. |
 | **Scalability** | A new data source (ADS-B, a second drone, another feed) is one more adapter publishing `TrackUpdate`. The track store is a dict keyed by callsign. Tens of drones cost nothing; past a few hundred, add a spatial index to the conflict detector. |
 | **Testability** | `traffic_sim.py` serves the same API as the competition server and SITL stands in for the drone, so everything can be tested with no hardware. Replay mode turns recorded flights into repeatable tests. |
 
@@ -164,7 +174,7 @@ At competition size (one drone plus roughly 5 to 20 others), a single `asyncio` 
 | Roadmap item | Component |
 |---|---|
 | V1: Backend listens to the web server | Traffic adapter, Normalizer, Track store |
-| V1: UI shows traffic relative to the GCS | Radar view |
+| V1: UI shows traffic relative to the GCS | Web gateway, Radar view |
 | V1: Simulation acts as the official web server | `traffic_sim.py` (mock server, same API) |
 | V2: Range rings, pan and zoom | Radar view |
 | V3: Trajectories and estimated positions | Predictor, Radar view |
